@@ -106,7 +106,7 @@ impl<'a> FirstPartyRegistrar<'a> {
     /// The closure runs only after the descriptor's required
     /// capabilities are checked against `granted`. On registration
     /// success the registrar parses the descriptor and calls
-    /// [`PluginRegistry::validate_registered_descriptor`]. If the
+    /// [`PluginRegistry::validate_registered_entities`]. If the
     /// parse, the capability check, or the cross-check fails, the
     /// caller (the gateway `serve` path) is expected to abort
     /// startup.
@@ -204,10 +204,11 @@ impl<'a> FirstPartyRegistrar<'a> {
             }
         }
 
+        let before = self.registry.manifest_ids();
         register_fn(self.registry, host)
             .with_context(|| format!("registering first-party plugin {:?}", descriptor.id))?;
         self.registry
-            .validate_registered_descriptor(descriptor)
+            .validate_registered_entities(descriptor, &before)
             .with_context(|| {
                 format!(
                     "descriptor / runtime-manifest cross-check for plugin {:?}",

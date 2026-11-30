@@ -127,6 +127,16 @@ pub fn validate_descriptor(
             manifest: manifest.name.clone(),
         });
     }
+    validate_entity_manifest(descriptor, manifest)
+}
+
+/// The part of [`validate_descriptor`] that also holds for each entity of
+/// a multi-entity plugin, whose manifests carry their own `id` and `name`:
+/// `plugin_class`, the `protocol_version` major and `provides`.
+pub fn validate_entity_manifest(
+    descriptor: &PluginDescriptor,
+    manifest: &PluginManifest,
+) -> Result<(), DescriptorError> {
     if descriptor.class != manifest.plugin_class {
         return Err(DescriptorError::ManifestMismatch {
             field: "class",

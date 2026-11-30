@@ -23,7 +23,7 @@ use mcpg_plugin_protocol::{
 use tokio::time::timeout;
 use tracing::{Instrument, debug, info, warn};
 
-use crate::descriptor::validate_descriptor;
+use crate::descriptor::{validate_descriptor, validate_entity_manifest};
 use crate::lifecycle::{AtomicPluginState, PluginState};
 
 /// Default per-plugin budget for `shutdown()` during drain. A
@@ -5986,6 +5986,50 @@ impl PluginRegistry {
             .map_err(|e| anyhow::anyhow!("descriptor / manifest mismatch: {e}"))
     }
 
+    /// The ids of every registered manifest, for
+    /// [`Self::validate_registered_entities`].
+    pub fn manifest_ids(&self) -> std::collections::BTreeSet<String> {
+        self.iter_manifests().map(|m| m.id.clone()).collect()
+    }
+
+    /// Cross-check `descriptor` against what one registration added, given
+    /// the manifest ids registered `before` it. A plugin with an entity
+    /// under the descriptor's id is checked as by
+    /// [`Self::validate_registered_descriptor`]. A multi-entity plugin
+    /// names each entity by itself, so when a registration added two or
+    /// more manifests, each is checked by [`validate_entity_manifest`]; a
+    /// registration that added fewer is refused.
+    pub fn validate_registered_entities(
+        &self,
+        descriptor: &PluginDescriptor,
+        before: &std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        if self.find_manifest(&descriptor.id).is_some() {
+            return self.validate_registered_descriptor(descriptor);
+        }
+        let mut added: Vec<&PluginManifest> = self
+            .iter_manifests()
+            .filter(|m| !before.contains(&m.id))
+            .collect();
+        added.dedup_by(|a, b| a.id == b.id);
+        // One entity under another id is drift, not a multi-entity plugin.
+        if added.len() < 2 {
+            anyhow::bail!(
+                "descriptor refers to unregistered plugin id: {}",
+                descriptor.id
+            );
+        }
+        for manifest in added {
+            validate_entity_manifest(descriptor, manifest).map_err(|e| {
+                anyhow::anyhow!(
+                    "descriptor / manifest mismatch for entity {}: {e}",
+                    manifest.id
+                )
+            })?;
+        }
+        Ok(())
+    }
+
     fn find_manifest(&self, id: &str) -> Option<&PluginManifest> {
         self.iter_manifests().find(|m| m.id == id)
     }
@@ -11753,6 +11797,44 @@ mod tests {
         let d = make_descriptor_matching(&test_manifest("ghost", PluginClass::ToolGate));
         let err = reg.validate_registered_descriptor(&d).unwrap_err();
         assert!(err.to_string().contains("unregistered plugin id"));
+    }
+
+    /// A multi-entity plugin registers each entity under its own id, none
+    /// of them the descriptor's: each entity it added is checked instead.
+    #[test]
+    fn a_multi_entity_plugin_is_checked_entity_by_entity() {
+        let mut reg = PluginRegistry::new();
+        reg.register_tool_gate(
+            Box::new(AllowGatePlugin(test_manifest(
+                "earlier",
+                PluginClass::Transform,
+            ))),
+            PluginTier::Native,
+            serde_json::json!({}),
+        )
+        .unwrap();
+        let before = reg.manifest_ids();
+        for id in ["multi.one", "multi.two"] {
+            reg.register_tool_gate(
+                Box::new(AllowGatePlugin(test_manifest(id, PluginClass::ToolGate))),
+                PluginTier::Native,
+                serde_json::json!({}),
+            )
+            .unwrap();
+        }
+        let mut d = make_descriptor_matching(&test_manifest("multi", PluginClass::ToolGate));
+        d.name = "Multi-entity plugin".into();
+        reg.validate_registered_entities(&d, &before)
+            .expect("every added entity agrees with the descriptor");
+
+        d.class = PluginClass::Transform;
+        let err = reg.validate_registered_entities(&d, &before).unwrap_err();
+        assert!(err.to_string().contains("entity multi.one"), "{err}");
+
+        let err = reg
+            .validate_registered_entities(&d, &reg.manifest_ids())
+            .unwrap_err();
+        assert!(err.to_string().contains("unregistered plugin id"), "{err}");
     }
 
     // -- Runtime disable / enable -------------------------------------------
