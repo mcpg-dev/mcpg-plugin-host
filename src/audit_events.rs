@@ -582,42 +582,6 @@ pub fn elicitation_requested_event(
     }
 }
 
-/// Build a `mcpg.roots.requested` event — emitted when a pipeline
-/// step suspends the call and asks the client for a `roots/list`
-/// answer (an `InputRequiredResult`). A disclosure event — the
-/// server learns something about the client's filesystem
-/// boundaries. Less risky than sampling but enterprise audit wants
-/// every server→client capability probe on record.
-/// `server_request_id` is the id of that pending input request.
-#[must_use]
-pub fn roots_requested_event(
-    actor: PluginIdentity,
-    request_id: &str,
-    session_id: Option<&str>,
-    pipeline_id: &str,
-    step_id: &str,
-    server_request_id: &str,
-) -> AuditEvent {
-    AuditEvent {
-        event_id: new_event_id(),
-        occurred_at: now_rfc3339_utc(),
-        actor,
-        action: "mcpg.roots.requested".into(),
-        resource: Some(format!("roots://{step_id}")),
-        outcome: AuditOutcome::Success,
-        request_id: Some(request_id.to_owned()),
-        upstream_request_id: None,
-        node_id: None,
-        details: serde_json::json!({
-            "session_id": session_id,
-            "pipeline_id": pipeline_id,
-            "step_id": step_id,
-            "server_request_id": server_request_id,
-        }),
-        prev_event_hash: None,
-    }
-}
-
 /// Build a `mcpg.completion.requested` event — emitted when a
 /// client requests autocomplete suggestions via
 /// `completion/complete`. Completions can touch
@@ -725,7 +689,7 @@ pub fn pipeline_started_event(
 /// event — emitted when the pipeline reaches a terminal state.
 /// `success = false` flips the action to `failed` and the outcome
 /// to `Failure`. `duration_ms` covers from start to terminal
-/// (including suspended-elicitation/sampling time the pipeline
+/// (including suspended-elicitation time the pipeline
 /// spent waiting on the client).
 #[allow(clippy::too_many_arguments)]
 #[must_use]
@@ -836,65 +800,6 @@ pub fn payment_outcome_event(
             "surface": ctx.surface,
             "receipt": receipt,
             "deny_reason": deny_reason,
-        }),
-        prev_event_hash: None,
-    }
-}
-
-/// Build a `mcpg.sampling.created` event — emitted when a pipeline
-/// step suspends the call and asks the client for a
-/// `sampling/createMessage` answer (an `InputRequiredResult`).
-/// Critical for cost attribution + AI governance ("who asked the
-/// gateway to spend tokens, what model, what prompt").
-/// `server_request_id` is the id of that pending input request.
-///
-/// `prompt_hash` is a stable correlation key (the gateway
-/// computes BLAKE3 of the canonical message form). Auditors
-/// match on this hash without ever storing the prompt
-/// plaintext on the audit lane.
-///
-/// FinOps note: `details.model_hint` + `details.max_tokens`
-/// feed cost-attribution dashboards directly — operator runs a
-/// sum over the sampling audit stream to spot run-away clients
-/// before the bill arrives.
-#[allow(clippy::too_many_arguments)]
-#[must_use]
-pub fn sampling_requested_event(
-    actor: PluginIdentity,
-    request_id: &str,
-    session_id: Option<&str>,
-    pipeline_id: &str,
-    step_id: &str,
-    server_request_id: &str,
-    prompt_hash: &str,
-    message_count: u64,
-    max_tokens: i64,
-    model_hint: Option<&str>,
-    include_context: Option<&str>,
-) -> AuditEvent {
-    AuditEvent {
-        event_id: new_event_id(),
-        occurred_at: now_rfc3339_utc(),
-        actor,
-        action: "mcpg.sampling.created".into(),
-        // The proxied LLM call's "resource" is the model the
-        // client will dispatch to; capture the hint or fall back
-        // to a generic identifier.
-        resource: Some(format!("sampling://{}", model_hint.unwrap_or("any"))),
-        outcome: AuditOutcome::Success,
-        request_id: Some(request_id.to_owned()),
-        upstream_request_id: None,
-        node_id: None,
-        details: serde_json::json!({
-            "session_id": session_id,
-            "pipeline_id": pipeline_id,
-            "step_id": step_id,
-            "server_request_id": server_request_id,
-            "prompt_hash": prompt_hash,
-            "message_count": message_count,
-            "max_tokens": max_tokens,
-            "model_hint": model_hint,
-            "include_context": include_context,
         }),
         prev_event_hash: None,
     }
@@ -1066,7 +971,7 @@ pub fn lifecycle_event(
 // ---------------------------------------------------------------------------
 
 /// Canonical-JSON BLAKE3 of a `serde_json::Value`. Returns the
-/// `blake3:<hex>` shape established by the sampling events so audit
+/// `blake3:<hex>` shape every hashing audit event uses, so audit
 /// consumers can interpret hashes uniformly across event types.
 /// Serialisation goes through `serde_json::to_vec` for stable byte
 /// ordering (serde_json preserves field order from the parsed
@@ -1900,7 +1805,7 @@ pub fn cluster_leader_event(
 
 /// Build a `mcpg.progress.notified` event — emitted at the central
 /// outbound progress-notification site (per chunk for streaming
-/// LLM, per pipeline-step transition for elicitation/sampling).
+/// LLM, per pipeline-step transition for elicitation).
 /// High volume; emit only when `audit.emit.progress`
 /// is on. Resource URI carries `request://{progress_token}` so
 /// auditors can stitch the progress trail to the originating
@@ -2376,42 +2281,6 @@ mod tests {
         assert!(reason.len() <= 1024, "reason capped, got {}", reason.len());
     }
 
-    // -- sampling/createMessage events -------------------------------
-
-    #[test]
-    fn sampling_requested_event_carries_finops_fields() {
-        let actor = sample_ctx().identity;
-        let ev = sampling_requested_event(
-            actor,
-            "req-99",
-            Some("sess-x"),
-            "pipe-42",
-            "summarise",
-            "srv-req-7",
-            "blake3:abcdef0123",
-            5,
-            2048,
-            Some("claude-sonnet-4"),
-            Some("thisServer"),
-        );
-        assert_eq!(ev.action, "mcpg.sampling.created");
-        assert_eq!(ev.outcome, AuditOutcome::Success);
-        assert_eq!(ev.resource.as_deref(), Some("sampling://claude-sonnet-4"));
-        assert_eq!(ev.request_id.as_deref(), Some("req-99"));
-        assert_eq!(ev.details["session_id"], "sess-x");
-        assert_eq!(ev.details["pipeline_id"], "pipe-42");
-        assert_eq!(ev.details["step_id"], "summarise");
-        assert_eq!(ev.details["server_request_id"], "srv-req-7");
-        assert_eq!(ev.details["prompt_hash"], "blake3:abcdef0123");
-        assert_eq!(ev.details["message_count"], 5);
-        assert_eq!(ev.details["max_tokens"], 2048);
-        assert_eq!(ev.details["model_hint"], "claude-sonnet-4");
-        assert_eq!(ev.details["include_context"], "thisServer");
-        // Actor is the original caller; `request_id` and `session_id` tie
-        // the event to that caller's request.
-        assert_eq!(ev.actor.subject_id.as_deref(), Some("alice"));
-    }
-
     // -- payment outcome events --------------------------------------
 
     #[test]
@@ -2517,24 +2386,6 @@ mod tests {
         assert_eq!(ev.resource.as_deref(), Some("elicitation://ask_user"));
         assert_eq!(ev.details["server_request_id"], "srv-req-99");
         assert_eq!(ev.details["mode"], "form");
-    }
-
-    // -- roots/list event --------------------------------------------
-
-    #[test]
-    fn roots_requested_event_carries_pipeline_context() {
-        let actor = sample_ctx().identity;
-        let ev = roots_requested_event(
-            actor,
-            "req-1",
-            Some("sess-1"),
-            "pipe-1",
-            "list_roots",
-            "srv-req-77",
-        );
-        assert_eq!(ev.action, "mcpg.roots.requested");
-        assert_eq!(ev.resource.as_deref(), Some("roots://list_roots"));
-        assert_eq!(ev.details["server_request_id"], "srv-req-77");
     }
 
     // -- completion event --------------------------------------------
@@ -2643,20 +2494,6 @@ mod tests {
         assert_eq!(ev.outcome, AuditOutcome::Denied);
         assert_eq!(ev.details["payment_kind"], "ucp");
         assert_eq!(ev.details["deny_reason"], "expired_credential");
-    }
-
-    #[test]
-    fn sampling_requested_event_handles_no_model_hint() {
-        let actor = sample_ctx().identity;
-        let ev = sampling_requested_event(
-            actor, "req-1", None, "p", "s", "srv", "blake3:0", 1, 512, None, None,
-        );
-        // Resource falls back to the generic identifier so audit
-        // queries on "every sampling call" still hit even when no
-        // model preference was carried through.
-        assert_eq!(ev.resource.as_deref(), Some("sampling://any"));
-        assert!(ev.details["session_id"].is_null());
-        assert!(ev.details["model_hint"].is_null());
     }
 
     // ----- plugin invocation visibility events -----------------------------
