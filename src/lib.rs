@@ -68,5 +68,6 @@ pub use registry::{
     AuditEmitPolicy, AuditEmitResult, AuditEnforcementFailure, AuditSinkPolicy,
     ChainIdentityOutcome, HttpRouteEntry, HttpRouteOverrideEntry, HttpRouteOverrides,
     LoadedPluginInfo, PluginRegistry, PolicyChainOutcome, RESERVED_OVERRIDE_PATH_PREFIXES,
+    TransformChainStopped, TransformOnError, TransformOptions,
 };
 pub use signature::SignaturePolicy;

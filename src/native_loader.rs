@@ -42,9 +42,9 @@ use mcpg_plugin_protocol::abi::{
     CatalogProviderVTable, ClusterVTable, ConfigProviderVTable, ContentStoreVTable,
     CredentialIssuerVTable, EventSinkRef, HttpRouteVTable, IdentityProviderVTable, LogSinkVTable,
     MCPG_PLUGIN_ABI_VERSION, MCPG_PLUGIN_REGISTER_SYMBOL, MetricsSinkVTable, PluginRegisterFn,
-    PluginRegistration, PolicyEngineVTable, RPluginContext, RPluginHandle, SecretProviderVTable,
-    StoreVTable, TelemetrySinkVTable, ToolGateVTable, TransformVTable, TransportVTable,
-    WatchStrategyVTable,
+    PluginRegistration, PolicyEngineVTable, RPluginContext, RPluginHandle, RTransformResult,
+    SecretProviderVTable, StoreVTable, TelemetrySinkVTable, ToolGateVTable, TransformVTable,
+    TransportVTable, WatchStrategyVTable,
 };
 use mcpg_plugin_protocol::audit::{AuditError, AuditEvent, AuditReceipt, AuditSink};
 use mcpg_plugin_protocol::backend::{BackendChunk, BackendChunkStream, CapabilitySet};
@@ -1273,6 +1273,22 @@ impl ToolGatePlugin for NativeToolGateAdapter {
     }
 }
 
+/// The reply of a transform slot. A rewritten value that is not JSON is an
+/// error, as it is for a WASM plugin.
+fn transform_reply(reply: RTransformResult) -> TransformResult {
+    match reply {
+        RTransformResult::Modified { value_json } => {
+            match serde_json::from_str(value_json.as_str()) {
+                Ok(value) => TransformResult::Modified { value },
+                Err(e) => TransformResult::Error {
+                    message: format!("native transform returned invalid JSON: {e}"),
+                },
+            }
+        }
+        other => other.into(),
+    }
+}
+
 /// Async-trait adapter that dispatches to a [`TransformVTable`].
 pub struct NativeTransformAdapter {
     library: Arc<LoadedNativePlugin>,
@@ -1405,7 +1421,7 @@ impl TransformPlugin for NativeTransformAdapter {
             move |handle| -> TransformResult {
                 let args = abi_stable::std_types::RStr::from(args_str.as_str());
                 let cfg = abi_stable::std_types::RStr::from(cfg_str.as_str());
-                vtable_fn(handle, r_ctx, args, cfg).into()
+                transform_reply(vtable_fn(handle, r_ctx, args, cfg))
             },
             move |f| TransformResult::Error {
                 message: match f {
@@ -1444,7 +1460,7 @@ impl TransformPlugin for NativeTransformAdapter {
             move |handle| -> TransformResult {
                 let res = abi_stable::std_types::RStr::from(res_str.as_str());
                 let cfg = abi_stable::std_types::RStr::from(cfg_str.as_str());
-                vtable_fn(handle, r_ctx, res, cfg).into()
+                transform_reply(vtable_fn(handle, r_ctx, res, cfg))
             },
             move |f| TransformResult::Error {
                 message: match f {
@@ -9607,6 +9623,7 @@ mod ferry_lifetime_tests {
         in_slot: AtomicBool,
         released: Mutex<bool>,
         release: Condvar,
+        stopped: AtomicBool,
         destroyed: AtomicUsize,
         destroyed_in_slot: AtomicUsize,
     }
@@ -9886,5 +9903,125 @@ mod ferry_lifetime_tests {
         wait_for_the_slot(&probe).await;
         drop(adapter);
         assert_destroyed_only_after_the_slot_returns(&probe).await;
+    }
+
+    extern "C" fn transform_manifest(_handle: RPluginHandle) -> RString {
+        manifest_json(PluginClass::Transform)
+    }
+
+    extern "C" fn mark_stopped(handle: RPluginHandle) {
+        probe(handle).stopped.store(true, Ordering::SeqCst);
+    }
+
+    /// A transform slot whose per-call config names what goes wrong.
+    extern "C" fn failing_transform(
+        handle: RPluginHandle,
+        _ctx: RPluginContext,
+        _value_json: RStr<'_>,
+        config_json: RStr<'_>,
+    ) -> RTransformResult {
+        let probe = probe(handle);
+        if probe.stopped.load(Ordering::SeqCst) {
+            return RTransformResult::Error {
+                message: "stopped".into(),
+            };
+        }
+        let config: serde_json::Value =
+            serde_json::from_str(config_json.as_str()).unwrap_or_default();
+        match config["mode"].as_str() {
+            Some("panic") => {
+                mcpg_plugin_protocol::abi::catch_panic_to_transform_error(|| panic!("engine"))
+            }
+            Some("block") => {
+                probe.block();
+                RTransformResult::Unchanged
+            }
+            Some("not-json") => RTransformResult::Modified {
+                value_json: "{".into(),
+            },
+            _ => RTransformResult::Modified {
+                value_json: r#""masked""#.into(),
+            },
+        }
+    }
+
+    /// A registry whose global chain holds one native transform.
+    fn transform_registry(
+        probe: &Arc<Probe>,
+        mode: &str,
+        on_error: crate::TransformOnError,
+    ) -> crate::PluginRegistry {
+        let vtable = TransformVTable {
+            make: probe_make,
+            manifest_json: transform_manifest,
+            transform_arguments: failing_transform,
+            transform_result: failing_transform,
+            shutdown: mark_stopped,
+            drop_instance: probe_destroy,
+        };
+        let adapter = NativeTransformAdapter::new_for_entity(
+            library(PluginClass::Transform),
+            &vtable,
+            config(probe),
+            "ferry-probe".into(),
+            services(),
+        )
+        .expect("the probe transform builds");
+        let mut registry = crate::PluginRegistry::new();
+        registry
+            .register_transform_with_options(
+                None,
+                Box::new(adapter),
+                mcpg_plugin_protocol::PluginTier::Native,
+                serde_json::json!({ "mode": mode }),
+                crate::TransformOptions {
+                    chain: true,
+                    on_error,
+                },
+            )
+            .expect("register the probe transform");
+        registry
+    }
+
+    /// Every way a native transform gives no value stops the chain in both
+    /// phases, and goes on with the given value only with `on_error: pass`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_native_transform_that_gives_no_value_stops_the_chain() {
+        use crate::{TransformChainStopped, TransformOnError};
+        let raw = serde_json::json!({ "ssn": "123" });
+        for mode in ["panic", "block", "not-json"] {
+            for on_error in [TransformOnError::Fail, TransformOnError::Pass] {
+                let probe = Arc::new(Probe::default());
+                let _unblock = Unblock(Arc::clone(&probe));
+                let registry = transform_registry(&probe, mode, on_error);
+                let expected = match on_error {
+                    TransformOnError::Fail => Err(TransformChainStopped),
+                    TransformOnError::Pass => Ok(raw.clone()),
+                };
+                let pre = registry.apply_transforms_pre(&context(), &raw).await;
+                assert_eq!(pre, expected, "pre, {mode}, {on_error:?}");
+                let post = registry.apply_transforms_post(&context(), &raw).await;
+                assert_eq!(post, expected, "post, {mode}, {on_error:?}");
+                probe.unblock();
+            }
+        }
+    }
+
+    /// A reload shuts the old registry down while its last calls still run.
+    /// Such a call gets the transformed value or an error, never the raw one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transform_call_after_shutdown_never_gives_the_raw_value() {
+        let probe = Arc::new(Probe::default());
+        let registry = transform_registry(&probe, "mask", crate::TransformOnError::Fail);
+        let raw = serde_json::json!({ "ssn": "123" });
+        assert_eq!(
+            registry.apply_transforms_post(&context(), &raw).await,
+            Ok(serde_json::json!("masked"))
+        );
+        registry.shutdown_all().await;
+        assert_eq!(
+            registry.apply_transforms_post(&context(), &raw).await,
+            Err(crate::TransformChainStopped)
+        );
     }
 }

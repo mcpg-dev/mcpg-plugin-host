@@ -1112,6 +1112,41 @@ pub fn transform_applied_event(
     }
 }
 
+/// Build a `mcpg.transform.failed` event — emitted when a transform gave no
+/// value. `effect` is `"stopped"` when the call got an error (`on_error:
+/// fail`) and `"passed"` when it went on with the value the transform was
+/// given (`on_error: pass`). The plugin's message is not part of the event:
+/// it can quote the value.
+#[must_use]
+pub fn transform_failed_event(
+    ctx: &PluginContext,
+    plugin_id: &str,
+    phase: &str,
+    effect: &str,
+) -> AuditEvent {
+    AuditEvent {
+        event_id: new_event_id(),
+        occurred_at: now_rfc3339_utc(),
+        actor: ctx.identity.clone(),
+        action: "mcpg.transform.failed".into(),
+        resource: Some(format!("plugin://{plugin_id}")),
+        outcome: AuditOutcome::Failure,
+        request_id: Some(ctx.request_id.clone()),
+        upstream_request_id: None,
+        node_id: None,
+        details: serde_json::json!({
+            "plugin_id": plugin_id,
+            "phase": phase,
+            "effect": effect,
+            "tool": ctx.tool_name,
+            "surface": ctx.surface,
+            "session_id": ctx.session_id,
+            "transport": ctx.transport,
+        }),
+        prev_event_hash: None,
+    }
+}
+
 /// Build a `mcpg.catalog.filtered` event — emitted once per
 /// `tools/list` response after the catalog provider chain runs.
 /// Closes an audit gap: operators want "did Alice

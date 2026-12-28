@@ -36,6 +36,55 @@ pub const DEFAULT_PLUGIN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 // Loaded plugin wrapper
 // ---------------------------------------------------------------------------
 
+/// What the global transform chain does when a transform gives no value: it
+/// returned an error, panicked, timed out, or serves no traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransformOnError {
+    /// Stop the chain; the caller gets an error and no value.
+    #[default]
+    Fail,
+    /// Go on with the value the transform was given.
+    Pass,
+}
+
+/// Per-entry settings of a transform plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransformOptions {
+    /// Whether the plugin runs on every tool call. When `false` only
+    /// [`PluginRegistry::transform_by_id`] reaches it.
+    pub chain: bool,
+    pub on_error: TransformOnError,
+}
+
+impl Default for TransformOptions {
+    fn default() -> Self {
+        Self {
+            chain: true,
+            on_error: TransformOnError::Fail,
+        }
+    }
+}
+
+/// The transform chain stopped, so there is no value to go on with. It
+/// carries no detail: the reason is in the log, because it can quote the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransformChainStopped;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransformPhase {
+    Pre,
+    Post,
+}
+
+impl TransformPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pre => "pre",
+            Self::Post => "post",
+        }
+    }
+}
+
 /// A loaded plugin instance with metadata. The `enforce` flag controls shadow mode:
 /// when false, Deny/Challenge decisions are logged but overridden to Allow, letting
 /// operators evaluate a new plugin in production without affecting traffic.
@@ -55,6 +104,8 @@ struct LoadedPlugin<T: ?Sized> {
     /// When false, the plugin runs in shadow mode: evaluate and log, but
     /// override Deny/Challenge → Allow. Defaults to true (enforce).
     enforce: bool,
+    /// Global-chain settings. Read for transform plugins only.
+    transform: TransformOptions,
     /// Current lifecycle state, mutable at runtime via admin-plane
     /// disable / enable / degrade operations. Stored in an atomic
     /// cell so chain-evaluation code can read it without taking a
@@ -1446,6 +1497,7 @@ impl PluginRegistry {
             tier,
             config,
             enforce,
+            transform: TransformOptions::default(),
             state: AtomicPluginState::new(PluginState::Active),
             registered_at: std::time::SystemTime::now(),
             inflight: Arc::new(InflightTracker::new()),
@@ -1473,6 +1525,25 @@ impl PluginRegistry {
         tier: PluginTier,
         config: serde_json::Value,
     ) -> Result<()> {
+        self.register_transform_with_options(
+            alias,
+            plugin,
+            tier,
+            config,
+            TransformOptions::default(),
+        )
+    }
+
+    /// [`Self::register_transform_with_alias`] with the entry's global-chain
+    /// settings.
+    pub fn register_transform_with_options(
+        &mut self,
+        alias: Option<String>,
+        plugin: Box<dyn TransformPlugin>,
+        tier: PluginTier,
+        config: serde_json::Value,
+        options: TransformOptions,
+    ) -> Result<()> {
         let manifest = plugin.manifest().clone();
         let alias = alias.unwrap_or_else(|| manifest.id.clone());
         self.validate_manifest(&manifest)?;
@@ -1483,6 +1554,8 @@ impl PluginRegistry {
             plugin_version = %manifest.version,
             plugin_name = %manifest.name,
             tier = %tier,
+            chain = options.chain,
+            on_error = ?options.on_error,
             "registered transform plugin"
         );
         self.transform_chain.push(LoadedPlugin {
@@ -1491,6 +1564,7 @@ impl PluginRegistry {
             tier,
             config,
             enforce: true,
+            transform: options,
             state: AtomicPluginState::new(PluginState::Active),
             registered_at: std::time::SystemTime::now(),
             inflight: Arc::new(InflightTracker::new()),
@@ -1542,6 +1616,7 @@ impl PluginRegistry {
             tier,
             config,
             enforce: true,
+            transform: TransformOptions::default(),
             state: AtomicPluginState::new(PluginState::Active),
             registered_at: std::time::SystemTime::now(),
             inflight: Arc::new(InflightTracker::new()),
@@ -4259,6 +4334,7 @@ impl PluginRegistry {
             tier,
             config,
             enforce: true,
+            transform: TransformOptions::default(),
             state: AtomicPluginState::new(PluginState::Active),
             registered_at: std::time::SystemTime::now(),
             inflight: Arc::new(InflightTracker::new()),
@@ -4725,9 +4801,9 @@ impl PluginRegistry {
         !self.tool_gate_chain.is_empty()
     }
 
-    /// Returns true if any transform plugins are registered.
+    /// Returns true if any transform plugin runs on every tool call.
     pub fn has_transform_plugins(&self) -> bool {
-        !self.transform_chain.is_empty()
+        self.transform_chain.iter().any(|p| p.transform.chain)
     }
 
     /// Returns true if any identity plugins are registered.
@@ -5598,7 +5674,9 @@ impl PluginRegistry {
     /// Operator action: mark a registered plugin as disabled.
     ///
     /// Disabled plugins remain loaded (their resources are not
-    /// freed) but are skipped during chain evaluation. The state
+    /// freed) but are skipped during chain evaluation. A disabled
+    /// transform of the global chain fails the call, unless its
+    /// `on_error` is [`TransformOnError::Pass`]. The state
     /// flip is lock-free — live requests in flight observe the
     /// change at their next chain iteration. Returns an error if
     /// no plugin with the given id is registered or the current
@@ -6491,23 +6569,45 @@ impl PluginRegistry {
     // Chain evaluation — Transforms
     // -----------------------------------------------------------------------
 
-    /// Apply pre-dispatch transforms to arguments.
-    ///
-    /// Transforms are applied in order; each transform receives the output
-    /// of the previous one. An error from any transform logs a warning and
-    /// returns the last-good value.
+    /// Apply pre-dispatch transforms to arguments. See
+    /// [`Self::apply_transforms`].
     pub async fn apply_transforms_pre(
         &self,
         ctx: &PluginContext,
         arguments: &serde_json::Value,
-    ) -> serde_json::Value {
-        if self.transform_chain.is_empty() {
-            return arguments.clone();
-        }
+    ) -> std::result::Result<serde_json::Value, TransformChainStopped> {
+        self.apply_transforms(TransformPhase::Pre, ctx, arguments)
+            .await
+    }
 
-        let mut current = arguments.clone();
-        for loaded in &self.transform_chain {
+    /// Apply post-dispatch transforms to results. See
+    /// [`Self::apply_transforms`].
+    pub async fn apply_transforms_post(
+        &self,
+        ctx: &PluginContext,
+        result: &serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, TransformChainStopped> {
+        self.apply_transforms(TransformPhase::Post, ctx, result)
+            .await
+    }
+
+    /// Run the chain in registration order; each transform receives the
+    /// output of the previous one. A transform that errors or serves no
+    /// traffic stops the chain, unless its `on_error` is
+    /// [`TransformOnError::Pass`]: then the chain goes on with the value the
+    /// transform was given.
+    async fn apply_transforms(
+        &self,
+        phase: TransformPhase,
+        ctx: &PluginContext,
+        value: &serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, TransformChainStopped> {
+        let mut current = value.clone();
+        for loaded in self.transform_chain.iter().filter(|p| p.transform.chain) {
             if !loaded.state.serves_traffic() {
+                Self::count_transform_outcome(loaded, phase, "error");
+                let reason = format!("the plugin is {}", loaded.state.load());
+                self.transform_failed(loaded, phase, ctx, &reason).await?;
                 continue;
             }
             // In-flight counter for graceful drain. Guard drops on
@@ -6521,34 +6621,47 @@ impl PluginRegistry {
             // plugins (e.g. transform-masking) emit nothing
             // themselves; this host-side wrapper is the canonical
             // emit point for their triad.
-            let span = tracing::info_span!(
-                "transform_apply_pre",
-                plugin_id = %loaded.manifest.id,
-                tool = %ctx.tool_name,
-            );
             let started = std::time::Instant::now();
-            let result = loaded
-                .instance
-                .transform_arguments(ctx, &current, &loaded.config)
-                .instrument(span)
-                .await;
-            let elapsed = started.elapsed();
-            let outcome = match &result {
-                TransformResult::Unchanged => "unchanged",
-                TransformResult::Modified { .. } => "modified",
-                TransformResult::Error { .. } => "error",
+            let result = match phase {
+                TransformPhase::Pre => {
+                    let span = tracing::info_span!(
+                        "transform_apply_pre",
+                        plugin_id = %loaded.manifest.id,
+                        tool = %ctx.tool_name,
+                    );
+                    loaded
+                        .instance
+                        .transform_arguments(ctx, &current, &loaded.config)
+                        .instrument(span)
+                        .await
+                }
+                TransformPhase::Post => {
+                    let span = tracing::info_span!(
+                        "transform_apply_post",
+                        plugin_id = %loaded.manifest.id,
+                        tool = %ctx.tool_name,
+                    );
+                    loaded
+                        .instance
+                        .transform_result(ctx, &current, &loaded.config)
+                        .instrument(span)
+                        .await
+                }
             };
-            metrics::counter!(
-                "mcpg_transform_applies_total",
-                "plugin_id" => loaded.manifest.id.to_string(),
-                "phase" => "pre",
-                "outcome" => outcome,
-            )
-            .increment(1);
+            let elapsed = started.elapsed();
+            Self::count_transform_outcome(
+                loaded,
+                phase,
+                match &result {
+                    TransformResult::Unchanged => "unchanged",
+                    TransformResult::Modified { .. } => "modified",
+                    TransformResult::Error { .. } => "error",
+                },
+            );
             metrics::histogram!(
                 "mcpg_transform_apply_ms",
                 "plugin_id" => loaded.manifest.id.to_string(),
-                "phase" => "pre",
+                "phase" => phase.as_str(),
             )
             .record(elapsed.as_millis() as f64);
             match result {
@@ -6560,7 +6673,7 @@ impl PluginRegistry {
                     let event = crate::audit_events::transform_applied_event(
                         ctx,
                         &loaded.manifest.id,
-                        "pre",
+                        phase.as_str(),
                         &current,
                         &value,
                     );
@@ -6568,90 +6681,73 @@ impl PluginRegistry {
                     current = value;
                 }
                 TransformResult::Error { message } => {
-                    warn!(
-                        plugin_id = %loaded.manifest.id,
-                        error = %message,
-                        "transform plugin error in pre-dispatch"
-                    );
+                    self.transform_failed(loaded, phase, ctx, &message).await?;
                 }
             }
         }
-        current
+        Ok(current)
     }
 
-    /// Apply post-dispatch transforms to results.
-    pub async fn apply_transforms_post(
-        &self,
-        ctx: &PluginContext,
-        result: &serde_json::Value,
-    ) -> serde_json::Value {
-        if self.transform_chain.is_empty() {
-            return result.clone();
-        }
+    fn count_transform_outcome(
+        loaded: &LoadedPlugin<dyn TransformPlugin>,
+        phase: TransformPhase,
+        outcome: &'static str,
+    ) {
+        metrics::counter!(
+            "mcpg_transform_applies_total",
+            "plugin_id" => loaded.manifest.id.to_string(),
+            "phase" => phase.as_str(),
+            "outcome" => outcome,
+        )
+        .increment(1);
+    }
 
-        let mut current = result.clone();
-        for loaded in &self.transform_chain {
-            if !loaded.state.serves_traffic() {
-                continue;
+    /// Log a transform that gave no value, and stop the chain unless the
+    /// entry passes errors. `reason` stays in the log: it can quote the value.
+    async fn transform_failed(
+        &self,
+        loaded: &LoadedPlugin<dyn TransformPlugin>,
+        phase: TransformPhase,
+        ctx: &PluginContext,
+        reason: &str,
+    ) -> std::result::Result<(), TransformChainStopped> {
+        let effect = match loaded.transform.on_error {
+            TransformOnError::Fail => "stopped",
+            TransformOnError::Pass => "passed",
+        };
+        let event = crate::audit_events::transform_failed_event(
+            ctx,
+            &loaded.manifest.id,
+            phase.as_str(),
+            effect,
+        );
+        let _ = self.emit_audit_event(&event).await;
+        match loaded.transform.on_error {
+            TransformOnError::Pass => {
+                warn!(
+                    plugin_alias = %loaded.alias,
+                    plugin_id = %loaded.manifest.id,
+                    phase = phase.as_str(),
+                    tool = %ctx.tool_name,
+                    error = %reason,
+                    "transform failed; the value goes on without it (`on_error: pass`)"
+                );
+                Ok(())
             }
-            // In-flight counter for graceful drain. Guard drops on
-            // any exit path after the await, wakes drain waiters
-            // when the counter reaches zero.
-            let _inflight = InflightGuard::acquire(&loaded.inflight);
-            let span = tracing::info_span!(
-                "transform_apply_post",
-                plugin_id = %loaded.manifest.id,
-                tool = %ctx.tool_name,
-            );
-            let started = std::time::Instant::now();
-            let outcome_value = loaded
-                .instance
-                .transform_result(ctx, &current, &loaded.config)
-                .instrument(span)
-                .await;
-            let elapsed = started.elapsed();
-            let outcome = match &outcome_value {
-                TransformResult::Unchanged => "unchanged",
-                TransformResult::Modified { .. } => "modified",
-                TransformResult::Error { .. } => "error",
-            };
-            metrics::counter!(
-                "mcpg_transform_applies_total",
-                "plugin_id" => loaded.manifest.id.to_string(),
-                "phase" => "post",
-                "outcome" => outcome,
-            )
-            .increment(1);
-            metrics::histogram!(
-                "mcpg_transform_apply_ms",
-                "plugin_id" => loaded.manifest.id.to_string(),
-                "phase" => "post",
-            )
-            .record(elapsed.as_millis() as f64);
-            match outcome_value {
-                TransformResult::Unchanged => {}
-                TransformResult::Modified { value } => {
-                    // Audit the rewrite — see the pre-dispatch sibling.
-                    let event = crate::audit_events::transform_applied_event(
-                        ctx,
-                        &loaded.manifest.id,
-                        "post",
-                        &current,
-                        &value,
-                    );
-                    let _ = self.emit_audit_event(&event).await;
-                    current = value;
-                }
-                TransformResult::Error { message } => {
-                    warn!(
-                        plugin_id = %loaded.manifest.id,
-                        error = %message,
-                        "transform plugin error in post-dispatch"
-                    );
-                }
+            TransformOnError::Fail => {
+                warn!(
+                    plugin_alias = %loaded.alias,
+                    plugin_id = %loaded.manifest.id,
+                    phase = phase.as_str(),
+                    tool = %ctx.tool_name,
+                    error = %reason,
+                    "transform failed; the call gets an error (`on_error: fail`). Set \
+                     `chain: false` on the plugins[] entry when only pipeline steps or \
+                     events use it, or `on_error: pass` to go on without it"
+                );
+                Err(TransformChainStopped)
             }
         }
-        current
     }
 
     // -----------------------------------------------------------------------
@@ -7483,8 +7579,152 @@ mod tests {
         )
         .unwrap();
         let input = serde_json::json!({"name": "alice"});
-        let output = reg.apply_transforms_pre(&test_context(), &input).await;
+        let output = reg
+            .apply_transforms_pre(&test_context(), &input)
+            .await
+            .unwrap();
         assert_eq!(output["name"], "ALICE");
+    }
+
+    /// Refuses every value and quotes it, as a parser error does.
+    struct RefusingTransform(PluginManifest);
+
+    #[async_trait]
+    impl TransformPlugin for RefusingTransform {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+        async fn transform_arguments(
+            &self,
+            _ctx: &PluginContext,
+            args: &serde_json::Value,
+            _config: &serde_json::Value,
+        ) -> TransformResult {
+            TransformResult::Error {
+                message: format!("cannot read {args}"),
+            }
+        }
+        async fn transform_result(
+            &self,
+            ctx: &PluginContext,
+            result: &serde_json::Value,
+            config: &serde_json::Value,
+        ) -> TransformResult {
+            self.transform_arguments(ctx, result, config).await
+        }
+    }
+
+    /// `refusing` with `options`, then a transform that upper-cases the
+    /// arguments, and a sink for the audit events.
+    fn refusing_chain(options: TransformOptions) -> (PluginRegistry, Arc<InMemoryAuditSink>) {
+        let mut reg = PluginRegistry::new();
+        let sink = audit_sink("dev.test.audit");
+        reg.register_audit_sink(sink.clone(), PluginTier::Native)
+            .unwrap();
+        let native = PluginTier::Native;
+        reg.register_transform_with_options(
+            None,
+            Box::new(RefusingTransform(test_manifest(
+                "refusing",
+                PluginClass::Transform,
+            ))),
+            native,
+            serde_json::json!({}),
+            options,
+        )
+        .unwrap();
+        reg.register_transform(
+            Box::new(UppercaseTransform(test_manifest(
+                "upper.1",
+                PluginClass::Transform,
+            ))),
+            native,
+            serde_json::json!({}),
+        )
+        .unwrap();
+        (reg, sink)
+    }
+
+    #[tokio::test]
+    async fn a_failed_transform_stops_the_chain_unless_errors_pass() {
+        let input = serde_json::json!({"name": "alice"});
+        for disabled in [false, true] {
+            let (reg, sink) = refusing_chain(TransformOptions::default());
+            if disabled {
+                reg.disable("refusing").unwrap();
+            }
+            let pre = reg.apply_transforms_pre(&test_context(), &input).await;
+            assert_eq!(pre, Err(TransformChainStopped), "disabled: {disabled}");
+            let post = reg.apply_transforms_post(&test_context(), &input).await;
+            assert_eq!(post, Err(TransformChainStopped), "disabled: {disabled}");
+            assert_failed_events(&sink, "stopped").await;
+
+            let (reg, sink) = refusing_chain(TransformOptions {
+                on_error: TransformOnError::Pass,
+                ..TransformOptions::default()
+            });
+            if disabled {
+                reg.disable("refusing").unwrap();
+            }
+            let pre = reg.apply_transforms_pre(&test_context(), &input).await;
+            assert_eq!(
+                pre,
+                Ok(serde_json::json!({"name": "ALICE"})),
+                "the next transform still runs, disabled: {disabled}"
+            );
+            let post = reg.apply_transforms_post(&test_context(), &input).await;
+            assert_eq!(post, Ok(input.clone()), "disabled: {disabled}");
+            assert_failed_events(&sink, "passed").await;
+        }
+    }
+
+    /// One `mcpg.transform.failed` for each phase, without the plugin's
+    /// message, which quotes the value.
+    async fn assert_failed_events(sink: &InMemoryAuditSink, effect: &str) {
+        let events = sink.emitted.lock().await;
+        let failed: Vec<_> = events
+            .iter()
+            .filter(|event| event.action == "mcpg.transform.failed")
+            .collect();
+        let phases: Vec<_> = failed.iter().map(|event| &event.details["phase"]).collect();
+        assert_eq!(phases, ["pre", "post"]);
+        for event in failed {
+            assert_eq!(event.details["effect"], effect);
+            assert_eq!(event.details["plugin_id"], "refusing");
+            let text = serde_json::to_string(event).unwrap();
+            assert!(!text.contains("alice"), "{text}");
+        }
+    }
+
+    /// `chain: false` keeps a transform out of the global chain; a step still
+    /// finds it by id.
+    #[tokio::test]
+    async fn a_transform_outside_the_chain_is_found_by_id_only() {
+        let (reg, _sink) = refusing_chain(TransformOptions {
+            chain: false,
+            ..TransformOptions::default()
+        });
+        let input = serde_json::json!({"name": "alice"});
+        let pre = reg.apply_transforms_pre(&test_context(), &input).await;
+        assert_eq!(pre, Ok(serde_json::json!({"name": "ALICE"})));
+        assert!(reg.transform_by_id("refusing").is_some());
+
+        let mut only = PluginRegistry::new();
+        only.register_transform_with_options(
+            None,
+            Box::new(RefusingTransform(test_manifest(
+                "refusing",
+                PluginClass::Transform,
+            ))),
+            PluginTier::Native,
+            serde_json::json!({}),
+            TransformOptions {
+                chain: false,
+                ..TransformOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!only.has_transform_plugins());
     }
 
     #[tokio::test]
@@ -7492,7 +7732,7 @@ mod tests {
         let reg = PluginRegistry::new();
         let input = serde_json::json!({"name": "alice"});
         let output = reg.apply_transforms_pre(&test_context(), &input).await;
-        assert_eq!(output, input);
+        assert_eq!(output, Ok(input));
     }
 
     // -- Identity tests ------------------------------------------------------
