@@ -42,6 +42,7 @@ pub mod package;
 pub(crate) mod plugin_log;
 pub(crate) mod policy_metering;
 pub mod registry;
+pub mod result_text;
 pub mod revocation;
 pub(crate) mod secret_metering;
 pub mod secret_resolver;

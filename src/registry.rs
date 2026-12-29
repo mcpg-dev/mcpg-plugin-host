@@ -6054,12 +6054,18 @@ impl PluginRegistry {
     /// The plugin id in the descriptor must already be registered;
     /// unregistered ids return an error.
     pub fn validate_registered_descriptor(&self, descriptor: &PluginDescriptor) -> Result<()> {
-        let manifest = self.find_manifest(&descriptor.id).ok_or_else(|| {
-            anyhow::anyhow!(
-                "descriptor refers to unregistered plugin id: {}",
-                descriptor.id
-            )
-        })?;
+        // One id can name entities of two classes: a backend that also has a
+        // transform. The descriptor describes the entity of its own class.
+        let manifest = self
+            .iter_manifests()
+            .find(|m| m.id == descriptor.id && m.plugin_class == descriptor.class)
+            .or_else(|| self.find_manifest(&descriptor.id))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "descriptor refers to unregistered plugin id: {}",
+                    descriptor.id
+                )
+            })?;
         validate_descriptor(descriptor, manifest)
             .map_err(|e| anyhow::anyhow!("descriptor / manifest mismatch: {e}"))
     }
@@ -6482,7 +6488,13 @@ impl PluginRegistry {
                     // A post gate may rewrite the result; carry it to the next
                     // gate and to the terminal return.
                     if let Some(r) = modified_result {
-                        current_result = r.clone();
+                        let mut rewritten = r.clone();
+                        Self::align_result_text(
+                            &loaded.manifest.id,
+                            &current_result,
+                            &mut rewritten,
+                        );
+                        current_result = rewritten;
                         result_modified = true;
                     }
                     continue;
@@ -6666,7 +6678,10 @@ impl PluginRegistry {
             .record(elapsed.as_millis() as f64);
             match result {
                 TransformResult::Unchanged => {}
-                TransformResult::Modified { value } => {
+                TransformResult::Modified { mut value } => {
+                    if phase == TransformPhase::Post {
+                        Self::align_result_text(&loaded.manifest.id, &current, &mut value);
+                    }
                     // Record what changed on the audit lane (hash-only,
                     // no plaintext). The transform
                     // plugin id attributes the rewrite for replay.
@@ -6686,6 +6701,23 @@ impl PluginRegistry {
             }
         }
         Ok(current)
+    }
+
+    /// Give the text copy of `structuredContent` the value that the plugin
+    /// wrote there. This runs after each plugin, so the next one reads one
+    /// answer. JSON text that says something else is counted, without content.
+    fn align_result_text(
+        plugin_id: &str,
+        before: &serde_json::Value,
+        after: &mut serde_json::Value,
+    ) {
+        if crate::result_text::follow_structured_content(before, after) {
+            metrics::counter!(
+                "mcpg_result_text_differs_total",
+                "plugin_id" => plugin_id.to_owned(),
+            )
+            .increment(1);
+        }
     }
 
     fn count_transform_outcome(
@@ -12029,6 +12061,38 @@ mod tests {
         d.class = PluginClass::Transform;
         let err = reg.validate_registered_descriptor(&d).unwrap_err();
         assert!(err.to_string().contains("class"));
+    }
+
+    /// A backend and its transform can share the plugin's id. The descriptor
+    /// is compared with the entity of its own class.
+    #[test]
+    fn a_descriptor_is_compared_with_the_entity_of_its_class() {
+        let mut reg = PluginRegistry::new();
+        let backend = test_manifest("shared", PluginClass::Backend);
+        let transform = test_manifest("shared", PluginClass::Transform);
+        reg.register_backend(
+            Arc::new(EchoBackendPlugin {
+                manifest: backend.clone(),
+                kind: "shared".into(),
+            }),
+            PluginTier::Native,
+        )
+        .unwrap();
+        reg.register_transform_with_options(
+            Some("shared:transform".to_owned()),
+            Box::new(UppercaseTransform(transform.clone())),
+            PluginTier::Native,
+            serde_json::json!({}),
+            TransformOptions::default(),
+        )
+        .unwrap();
+        for manifest in [&backend, &transform] {
+            reg.validate_registered_descriptor(&make_descriptor_matching(manifest))
+                .expect("the entity of this class agrees");
+        }
+        let gate = make_descriptor_matching(&test_manifest("shared", PluginClass::ToolGate));
+        let err = reg.validate_registered_descriptor(&gate).unwrap_err();
+        assert!(err.to_string().contains("class"), "{err}");
     }
 
     #[test]

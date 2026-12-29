@@ -9665,8 +9665,8 @@ mod ferry_lifetime_tests {
     }
 
     fn probe<'a>(handle: RPluginHandle) -> &'a Probe {
-        // SAFETY: `probe_make` returns the address of a `Probe` that the test
-        // keeps alive past every slot call.
+        // SAFETY: the instance owns a share of the `Probe` from `probe_make` to
+        // `probe_destroy`, and no slot runs outside of that.
         unsafe { &*(handle as *const Probe) }
     }
 
@@ -9679,7 +9679,11 @@ mod ferry_lifetime_tests {
             .ok()
             .and_then(|config| config["probe"].as_u64())
             .map_or(std::ptr::null_mut(), |address| {
-                address as usize as RPluginHandle
+                let probe = address as usize as *const Probe;
+                // SAFETY: `config` gives the address of an `Arc<Probe>` that
+                // the test holds while it builds the adapter.
+                unsafe { Arc::increment_strong_count(probe) };
+                probe as RPluginHandle
             })
     }
 
@@ -9718,6 +9722,8 @@ mod ferry_lifetime_tests {
             probe.destroyed_in_slot.fetch_add(1, Ordering::SeqCst);
         }
         probe.destroyed.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: gives back the share that `probe_make` took.
+        unsafe { Arc::decrement_strong_count(handle as *const Probe) };
     }
 
     extern "C" fn probe_shutdown(_handle: RPluginHandle) {}
