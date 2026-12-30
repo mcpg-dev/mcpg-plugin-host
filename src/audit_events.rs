@@ -1347,6 +1347,9 @@ pub fn config_feature_flags_active_event(active: serde_json::Value) -> AuditEven
     }
 }
 
+/// The `error` of every failed `mcpg.config.reloaded` event.
+const RELOAD_FAILED: &str = "the reload failed; the log of the gateway has the reason";
+
 /// Build a `mcpg.config.reloaded` event — emitted at the end of
 /// `app::reload_config`, success or failure path. Closes an audit
 /// gap: operators pushing config changes via
@@ -1362,18 +1365,20 @@ pub fn config_feature_flags_active_event(active: serde_json::Value) -> AuditEven
 /// before and after the reload. On the failure path
 /// `next_sha256` is `None` — the reload aborted before swapping
 /// in the new runtime, so the previous config is still live.
+///
+/// A failure has a fixed `error`: the text of a reload error can quote a
+/// setting, so it goes to the log and never to the audit lane.
 #[must_use]
 pub fn config_reloaded_event(
     source: &str,
     success: bool,
-    error: Option<&str>,
     prev_sha256: Option<&str>,
     next_sha256: Option<&str>,
 ) -> AuditEvent {
-    let outcome = if success {
-        AuditOutcome::Success
+    let (outcome, error) = if success {
+        (AuditOutcome::Success, None)
     } else {
-        AuditOutcome::Failure
+        (AuditOutcome::Failure, Some(RELOAD_FAILED))
     };
     AuditEvent {
         event_id: new_event_id(),
@@ -2731,7 +2736,7 @@ mod tests {
 
     #[test]
     fn config_reloaded_event_success_path() {
-        let ev = config_reloaded_event("sighup", true, None, Some("aaaa"), Some("bbbb"));
+        let ev = config_reloaded_event("sighup", true, Some("aaaa"), Some("bbbb"));
         assert_eq!(ev.action, "mcpg.config.reloaded");
         assert_eq!(ev.outcome, AuditOutcome::Success);
         assert_eq!(ev.resource.as_deref(), Some("config://gateway"));
@@ -2743,16 +2748,10 @@ mod tests {
     }
 
     #[test]
-    fn config_reloaded_event_failure_carries_error_and_keeps_prev_sha() {
-        let ev = config_reloaded_event(
-            "control_plane",
-            false,
-            Some("yaml parse error"),
-            Some("aaaa"),
-            None,
-        );
+    fn config_reloaded_event_failure_points_to_the_log_and_keeps_prev_sha() {
+        let ev = config_reloaded_event("control_plane", false, Some("aaaa"), None);
         assert_eq!(ev.outcome, AuditOutcome::Failure);
-        assert_eq!(ev.details["error"], "yaml parse error");
+        assert_eq!(ev.details["error"], RELOAD_FAILED);
         assert_eq!(ev.details["prev_config_sha256"], "aaaa");
         assert!(ev.details["next_config_sha256"].is_null());
     }

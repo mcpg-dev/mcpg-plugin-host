@@ -278,13 +278,14 @@ async fn resolve_walk(value: &mut Value, registry: &PluginRegistry, report: &mut
                             }
                         }
                         Err(e) => {
-                            let err_msg = e.to_string();
+                            // The text of a provider can hold an address with
+                            // a key in it; it goes to the report below.
                             let event = crate::audit_events::secret_resolved_event(
                                 crate::audit_events::system_identity(),
                                 &scheme_owned,
                                 &secret_ref_owned,
                                 false,
-                                Some(&err_msg),
+                                Some(e.kind_label()),
                             );
                             let _ = registry.emit_audit_event(&event).await;
                             report.failures.push(ResolveFailure {

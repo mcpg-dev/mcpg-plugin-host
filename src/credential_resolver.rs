@@ -108,8 +108,8 @@ impl CredentialResolverError {
     }
 
     /// Operator-visible message — full structured detail including
-    /// `(plugin_id, target, part)` triple. Goes to audit + tracing
-    /// span events. NEVER reaches the caller. Identical to
+    /// `(plugin_id, target, part)` triple. Goes to the log.
+    /// NEVER reaches the caller. Identical to
     /// `Display::fmt` today; kept as a distinct method so future
     /// changes to either surface (caller redaction, operator
     /// elaboration) don't accidentally drift.
@@ -120,7 +120,9 @@ impl CredentialResolverError {
 
     /// Structured fields suitable for an audit event's payload. The
     /// gateway emits these via `audit_events::credential_resolution_failed_event`
-    /// at the call site that detects the failure.
+    /// at the call site that detects the failure. A failed issuance gives the
+    /// kind of the error only: the text of an issuer can hold an address with
+    /// a key in it, and it is in the log line with the same request id.
     #[must_use]
     pub fn audit_fields(&self) -> CredentialResolutionFailureFields {
         match self {
@@ -136,7 +138,7 @@ impl CredentialResolverError {
                 plugin_id: parse_plugin_id_from_uri(uri).unwrap_or_default(),
                 target: parse_target_from_uri(uri).unwrap_or_default(),
                 part: parse_part_from_uri(uri),
-                detail: error.to_string(),
+                detail: error.kind_label().to_owned(),
             },
             Self::UnknownPart {
                 uri,
@@ -371,13 +373,12 @@ fn resolve_walk<'a>(
                         cred
                     }
                     Err(e) => {
-                        let err_msg = e.to_string();
                         let event = crate::audit_events::credential_issued_event(
                             identity.clone(),
                             &cred_ref.plugin_id,
                             &cred_ref.target,
                             false,
-                            Some(&err_msg),
+                            Some(e.kind_label()),
                         );
                         let _ = registry.emit_audit_event(&event).await;
                         return Err(CredentialResolverError::Issuance {
@@ -780,7 +781,7 @@ mod tests {
         assert_eq!(f.plugin_id, "vault-pg");
         assert_eq!(f.target, "orders-readonly");
         assert_eq!(f.part, None);
-        assert!(f.detail.contains("vault transient timeout"));
+        assert_eq!(f.detail, "backend");
     }
 
     #[test]
